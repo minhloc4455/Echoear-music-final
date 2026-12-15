@@ -1,0 +1,242 @@
+name: Build EchoEar Music (official v2.6.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      music_server:
+        description: "Dia chi may chu nhac (IP dien thoai)"
+        default: "http://192.168.2.52:8000"
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Get official source (v2.6.0)
+        shell: bash
+        run: |
+          git init -q src && cd src
+          git fetch -q --depth 1 https://github.com/78/xiaozhi-esp32 4de00aed740595a8713b01f8332b9b2cf30685bc
+          git checkout -q FETCH_HEAD
+
+      - name: Add music player
+        shell: bash
+        working-directory: src
+        env:
+          MUSIC_SERVER: ${{ inputs.music_server }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, pathlib
+
+          def sub(text, old, new):
+              assert text.count(old) == 1, "patch failed: " + old[:60]
+              return text.replace(old, new)
+
+          SERVER = os.environ.get("MUSIC_SERVER", "http://192.168.2.52:8000").rstrip("/")
+          main = pathlib.Path("main")
+
+          # ---- application.h: public helpers ----
+          h = main / "application.h"
+          s = h.read_text(encoding="utf-8")
+          s = sub(s, "    AudioService& GetAudioService() { return audio_service_; }\n",
+          """    AudioService& GetAudioService() { return audio_service_; }
+
+              // Music playback (Ogg/Opus over HTTP) through the notification player
+              void StartMusicUrl(std::string audio_url, std::string title);
+              void StopMusic();
+              void CloseAudioChannelForMusic();
+              bool IsMusicBusy() const { return notify_player_.IsBusy(); }
+          """)
+          h.write_text(s, encoding="utf-8")
+
+          # ---- application.cc: implementations ----
+          c = main / "application.cc"
+          s = c.read_text(encoding="utf-8")
+          s += """
+
+          void Application::StartMusicUrl(std::string audio_url, std::string title) {
+              Schedule([this, url = std::move(audio_url), title = std::move(title)]() mutable {
+                  std::vector<NotifySubtitle> subtitles;
+                  if (!title.empty()) {
+                      subtitles.push_back({.start_ms = 0, .text = title});
+                  }
+                  StartNotification(std::move(url), std::move(subtitles));
+              });
+          }
+
+          void Application::StopMusic() {
+              Schedule([this]() {
+                  if (GetDeviceState() == kDeviceStateNotifying) {
+                      StopNotification();
+                  }
+              });
+          }
+
+          void Application::CloseAudioChannelForMusic() {
+              Schedule([this]() {
+                  if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                      protocol_->CloseAudioChannel();
+                  }
+              });
+          }
+          """
+          c.write_text(s, encoding="utf-8")
+
+          # ---- mcp_server.cc: music tools ----
+          m = main / "mcp_server.cc"
+          s = m.read_text(encoding="utf-8")
+          s = sub(s, "#include <esp_pthread.h>\n",
+                  "#include <esp_pthread.h>\n#include <cJSON.h>\n#include <freertos/FreeRTOS.h>\n"
+                  "#include <freertos/task.h>\n#include <memory>\n")
+
+          helpers = r'''
+          namespace {
+          constexpr const char* kMusicDefaultServer = "__MUSIC_SERVER__";
+
+          std::string MusicServerBase() {
+              Settings settings("music", false);
+              std::string base = settings.GetString("server", kMusicDefaultServer);
+              while (!base.empty() && base.back() == '/') {
+                  base.pop_back();
+              }
+              return base;
+          }
+
+          std::string MusicUrlEncode(const std::string& input) {
+              static const char* kHex = "0123456789ABCDEF";
+              std::string out;
+              for (unsigned char ch : input) {
+                  if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+                      out += static_cast<char>(ch);
+                  } else {
+                      out += '%';
+                      out += kHex[ch >> 4];
+                      out += kHex[ch & 15];
+                  }
+              }
+              return out;
+          }
+
+          void MusicTask(void* arg) {
+              std::unique_ptr<std::string> song(static_cast<std::string*>(arg));
+              auto& app = Application::GetInstance();
+              std::string url;
+              std::string title;
+
+              {
+                  auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+                  http->SetTimeout(30000);
+                  std::string search_url = MusicServerBase() + "/search?q=" + MusicUrlEncode(*song);
+                  auto opened = http->Open("GET", search_url);
+                  if (opened) {
+                      auto status = http->GetStatusCode();
+                      if (status && *status == 200) {
+                          std::string body = http->ReadAll();
+                          cJSON* root = cJSON_Parse(body.c_str());
+                          if (root != nullptr) {
+                              auto json_url = cJSON_GetObjectItem(root, "url");
+                              auto json_title = cJSON_GetObjectItem(root, "title");
+                              if (cJSON_IsString(json_url)) {
+                                  url = json_url->valuestring;
+                              }
+                              if (cJSON_IsString(json_title)) {
+                                  title = json_title->valuestring;
+                              }
+                              cJSON_Delete(root);
+                          }
+                      } else {
+                          ESP_LOGE(TAG, "Music search failed, status=%d", status ? *status : -1);
+                      }
+                      http->Close();
+                  } else {
+                      ESP_LOGE(TAG, "Music server unreachable: %s", search_url.c_str());
+                  }
+              }
+
+              if (url.empty()) {
+                  app.Schedule([]() {
+                      Application::GetInstance().Alert("Nhac", "Khong tim duoc bai hat", "sad");
+                  });
+                  vTaskDelete(nullptr);
+                  return;
+              }
+
+              // Wait for the assistant to finish speaking, then leave the conversation and start music.
+              bool saw_speaking = false;
+              bool stop_requested = false;
+              for (int i = 0; i < 300; ++i) {
+                  auto state = app.GetDeviceState();
+                  if (state == kDeviceStateSpeaking) {
+                      saw_speaking = true;
+                  } else if (state == kDeviceStateNotifying) {
+                      if (!stop_requested) {
+                          app.StopMusic();
+                          stop_requested = true;
+                      }
+                  } else if (state == kDeviceStateIdle) {
+                      if (!app.IsMusicBusy()) {
+                          break;
+                      }
+                  } else if (state == kDeviceStateListening && (saw_speaking || i >= 30)) {
+                      app.CloseAudioChannelForMusic();
+                  }
+                  vTaskDelay(pdMS_TO_TICKS(200));
+              }
+              app.StartMusicUrl(url, title);
+              vTaskDelete(nullptr);
+          }
+          }  // namespace
+
+          '''.replace("__MUSIC_SERVER__", SERVER)
+          s = sub(s, "void McpServer::AddCommonTools() {", helpers + "void McpServer::AddCommonTools() {")
+
+          tools = r'''
+              AddTool("self.music.play_song",
+                      "Play a song or music from the internet on the speaker. Use it when the user asks to "
+                      "play, open or listen to a song, a singer or music. Pass the song name and singer "
+                      "as the user said it. After calling, reply with one very short sentence only.",
+                      PropertyList({Property("song_name", kPropertyTypeString)}),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          auto* arg = new std::string(properties["song_name"].value<std::string>());
+                          if (xTaskCreate(MusicTask, "music_search", 8192, arg, 3, nullptr) != pdPASS) {
+                              delete arg;
+                              return false;
+                          }
+                          return true;
+                      });
+
+              AddTool("self.music.stop", "Stop the music that is playing now.", PropertyList(),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          Application::GetInstance().StopMusic();
+                          return true;
+                      });
+
+              AddTool("self.music.set_server",
+                      "Set the address of the music server, for example http://192.168.1.10:8000",
+                      PropertyList({Property("server", kPropertyTypeString)}),
+                      [](const PropertyList& properties) -> ReturnValue {
+                          Settings settings("music", true);
+                          settings.SetString("server", properties["server"].value<std::string>());
+                          return true;
+                      });
+
+          '''
+          s = sub(s, "    // Restore the original tools list to the end of the tools list\n",
+                  tools + "    // Restore the original tools list to the end of the tools list\n")
+          m.write_text(s, encoding="utf-8")
+          print("patched OK")
+          PYEOF
+
+      - name: Build
+        shell: bash
+        working-directory: src
+        run: |
+          . $IDF_PATH/export.sh
+          python scripts/build.py espressif/esp-vocat
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: echoear-music-firmware
+          path: src/build/merged-binary.bin
